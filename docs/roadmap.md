@@ -1,4 +1,4 @@
-﻿# SafeTutor Gate — 10-Day Execution Roadmap
+# SafeTutor Gate — 10-Day Execution Roadmap
 
 - **Repo:** `safetutor-gate` (`main`)
 - **Window:** Dec 31, 2026 – Jan 9, 2027
