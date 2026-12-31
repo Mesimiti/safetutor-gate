@@ -49,8 +49,13 @@ CREATE TABLE IF NOT EXISTS mastery_evidence (
 
 CREATE TABLE IF NOT EXISTS policy_versions (
     version_id TEXT PRIMARY KEY,
-    is_active INTEGER NOT NULL DEFAULT 0 CHECK (is_active IN (0, 1)),
     created_at_utc TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS active_policy (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    version_id TEXT NOT NULL REFERENCES policy_versions(version_id),
+    updated_at_utc TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS audit_events (
@@ -76,13 +81,16 @@ BEGIN
     SELECT RAISE(ABORT, 'audit_events is append-only');
 END;
 
-CREATE TRIGGER IF NOT EXISTS trg_policy_versions_single_active
-AFTER UPDATE OF is_active ON policy_versions
-WHEN NEW.is_active = 1
+CREATE TRIGGER IF NOT EXISTS trg_policy_versions_no_update
+BEFORE UPDATE ON policy_versions
 BEGIN
-    UPDATE policy_versions
-    SET is_active = 0
-    WHERE version_id != NEW.version_id AND is_active = 1;
+    SELECT RAISE(ABORT, 'policy_versions is immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_policy_versions_no_delete
+BEFORE DELETE ON policy_versions
+BEGIN
+    SELECT RAISE(ABORT, 'policy_versions is immutable');
 END;
 """
 
@@ -119,6 +127,59 @@ def init_schema(conn: sqlite3.Connection) -> None:
                 buf.clear()
         if buf:
             raise sqlite3.OperationalError("incomplete SQL statement in SCHEMA_SQL")
+        conn.execute("COMMIT;")
+    except Exception:
+        try:
+            conn.execute("ROLLBACK;")
+        except sqlite3.OperationalError:
+            pass
+        raise
+
+
+def set_active_policy(
+    conn: sqlite3.Connection,
+    *,
+    version_id: str,
+    now_utc: str,
+) -> None:
+    conn.execute("BEGIN IMMEDIATE;")
+    try:
+        exists = conn.execute(
+            "SELECT 1 FROM policy_versions WHERE version_id = ?",
+            (version_id,),
+        ).fetchone()
+        if exists is None:
+            raise ValueError(f"unknown policy version: {version_id}")
+
+        prev = conn.execute("SELECT version_id FROM active_policy WHERE id = 1").fetchone()
+        prev_version_id = prev["version_id"] if prev is not None else None
+
+        conn.execute(
+            """
+            INSERT INTO active_policy (id, version_id, updated_at_utc)
+            VALUES (1, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                version_id = excluded.version_id,
+                updated_at_utc = excluded.updated_at_utc
+            """,
+            (version_id, now_utc),
+        )
+        conn.execute(
+            """
+            INSERT INTO audit_events (
+                event_type, learner_id, attempt_id, idempotency_key,
+                policy_version_id, payload_json, created_at_utc
+            ) VALUES ('POLICY_POINTER_FLIPPED', NULL, NULL, NULL, ?, ?, ?)
+            """,
+            (
+                version_id,
+                json.dumps(
+                    {"from_version_id": prev_version_id, "to_version_id": version_id},
+                    sort_keys=True,
+                ),
+                now_utc,
+            ),
+        )
         conn.execute("COMMIT;")
     except Exception:
         try:

@@ -3,7 +3,13 @@ from pathlib import Path
 
 import pytest
 
-from safetutor_gate.db import claim_idempotency, complete_attempt_atomic, connect, init_schema
+from safetutor_gate.db import (
+    claim_idempotency,
+    complete_attempt_atomic,
+    connect,
+    init_schema,
+    set_active_policy,
+)
 
 
 def test_pragmas_and_schema(tmp_path: Path) -> None:
@@ -361,5 +367,39 @@ def test_mastery_evidence_correctness_check_and_roundtrip(tmp_path: Path) -> Non
             "SELECT correctness FROM mastery_evidence WHERE learner_id = 'learner-c' AND attempt_id = 'att-c2'"
         ).fetchone()
         assert row["correctness"] == 0
+    finally:
+        conn.close()
+
+
+def test_policy_versions_immutable_and_active_pointer_audited(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "gate.db")
+    try:
+        init_schema(conn)
+        conn.execute(
+            "INSERT INTO policy_versions (version_id, created_at_utc) VALUES ('pol-1', '2026-12-31T10:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO policy_versions (version_id, created_at_utc) VALUES ('pol-2', '2026-12-31T10:01:00Z')"
+        )
+
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "UPDATE policy_versions SET created_at_utc = 'x' WHERE version_id = 'pol-1'"
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("DELETE FROM policy_versions WHERE version_id = 'pol-1'")
+
+        set_active_policy(conn, version_id="pol-1", now_utc="2026-12-31T10:02:00Z")
+        set_active_policy(conn, version_id="pol-2", now_utc="2026-12-31T10:03:00Z")
+
+        active = conn.execute("SELECT version_id FROM active_policy WHERE id = 1").fetchone()
+        assert active["version_id"] == "pol-2"
+
+        flips = conn.execute(
+            "SELECT policy_version_id, payload_json FROM audit_events WHERE event_type = 'POLICY_POINTER_FLIPPED' ORDER BY id"
+        ).fetchall()
+        assert len(flips) == 2
+        assert flips[0]["policy_version_id"] == "pol-1"
+        assert flips[1]["policy_version_id"] == "pol-2"
     finally:
         conn.close()
