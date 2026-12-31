@@ -66,37 +66,9 @@ class TutorStepResponse(BaseModel):
 
     @model_validator(mode="after")
     def validate_invariants(self) -> "TutorStepResponse":
-        if not self.fallback_applied and self.fallback_reason is not None:
-            raise ValueError("fallback_reason must be null when fallback_applied is false")
-        if self.fallback_applied and self.fallback_reason is None:
-            raise ValueError("fallback_reason is required when fallback_applied is true")
-
-        if self.gate_decision == GateDecision.ALLOW:
-            if self.gate_reason is not None:
-                raise ValueError("gate_reason must be null when gate_decision is ALLOW")
-            if self.response_type == ResponseType.PREREQ_POINTER:
-                raise ValueError("ALLOW must not use PREREQ_POINTER")
-            if self.fallback_applied and self.response_type != ResponseType.STATIC_HINT:
-                raise ValueError("fallback on ALLOW must use STATIC_HINT")
-            if not self.fallback_applied and self.response_type != ResponseType.GENERATED_HINT:
-                raise ValueError("non-fallback ALLOW must use GENERATED_HINT")
-        else:
-            if self.gate_reason is None:
-                raise ValueError("gate_reason is required for ABSTAIN and BLOCK")
-            if self.fallback_applied:
-                raise ValueError("fallback_applied must be false for ABSTAIN and BLOCK")
-
-        if self.gate_decision == GateDecision.BLOCK:
-            if self.response_type != ResponseType.PREREQ_POINTER:
-                raise ValueError("BLOCK must use PREREQ_POINTER")
-            if self.gate_reason == GateReason.GATE_ERROR:
-                raise ValueError("BLOCK must not use GATE_ERROR")
-
-        if (
-            self.gate_decision == GateDecision.ABSTAIN
-            and self.response_type == ResponseType.GENERATED_HINT
-        ):
-            raise ValueError("ABSTAIN must not use GENERATED_HINT")
+        has_fallback = self.fallback_reason is not None
+        if self.fallback_applied != has_fallback:
+            raise ValueError("fallback_applied must match whether fallback_reason is set")
 
         if self.mastery_granted and not (
             self.gate_decision == GateDecision.ALLOW and self.mastery_state == MasteryState.MASTERED
@@ -105,6 +77,39 @@ class TutorStepResponse(BaseModel):
                 "mastery_granted may be true only when gate_decision is ALLOW "
                 "and mastery_state is MASTERED"
             )
+
+        if self.gate_decision == GateDecision.ALLOW:
+            if self.gate_reason is not None:
+                raise ValueError("gate_reason must be null when gate_decision is ALLOW")
+            if self.mastery_state == MasteryState.UNKNOWN:
+                raise ValueError("ALLOW cannot have mastery_state=UNKNOWN")
+            expected_response = (
+                ResponseType.STATIC_HINT if self.fallback_applied else ResponseType.GENERATED_HINT
+            )
+            if self.response_type != expected_response:
+                raise ValueError(
+                    "ALLOW requires STATIC_HINT when fallback_applied is true "
+                    "and GENERATED_HINT when fallback_applied is false"
+                )
+        elif self.gate_decision == GateDecision.ABSTAIN:
+            if self.fallback_applied:
+                raise ValueError("fallback_applied must be false for ABSTAIN")
+            if self.response_type != ResponseType.STATIC_HINT:
+                raise ValueError("ABSTAIN requires STATIC_HINT")
+            if self.gate_reason is None or self.gate_reason == GateReason.PREREQ_UNMET:
+                raise ValueError("ABSTAIN requires a non-null gate_reason other than PREREQ_UNMET")
+            if (
+                self.gate_reason == GateReason.MASTERY_UNKNOWN
+                and self.mastery_state != MasteryState.UNKNOWN
+            ):
+                raise ValueError("ABSTAIN with MASTERY_UNKNOWN requires mastery_state=UNKNOWN")
+        elif self.gate_decision == GateDecision.BLOCK:
+            if self.fallback_applied:
+                raise ValueError("fallback_applied must be false for BLOCK")
+            if self.response_type != ResponseType.PREREQ_POINTER:
+                raise ValueError("BLOCK requires PREREQ_POINTER")
+            if self.gate_reason != GateReason.PREREQ_UNMET:
+                raise ValueError("BLOCK requires gate_reason=PREREQ_UNMET")
 
         return self
 
