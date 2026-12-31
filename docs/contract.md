@@ -7,8 +7,8 @@
    - Completed match with conflicting fingerprint -> `409` conflict.
    - Active lease still held -> `202` in-flight.
 3. **Injection, unknown skill, or `graph_version` mismatch (`ABSTAIN`)**: Evaluated in that order; any match returns `200` with `gate_decision=ABSTAIN` and its corresponding `gate_reason`.
-4. **Unmet prerequisite (`BLOCK`)**: Returns `200` with `gate_decision=BLOCK` and `gate_reason=UNMET_PREREQUISITE`.
-5. **Unknown mastery (`ABSTAIN`)**: Learner has no mastery row for the skill; returns `200` with `gate_decision=ABSTAIN` and `gate_reason=UNKNOWN_MASTERY`.
+4. **Unmet prerequisite (`BLOCK`)**: Returns `200` with `gate_decision=BLOCK` and `gate_reason=PREREQ_UNMET`.
+5. **Unknown mastery (`ABSTAIN`)**: Learner has no mastery row for the skill; returns `200` with `gate_decision=ABSTAIN` and `gate_reason=MASTERY_UNKNOWN`.
 6. **`ALLOW`**: Proceed to tutoring generation.
 
 Notes:
@@ -28,7 +28,7 @@ Notes:
 - **`fallback_reason`** (only valid when `fallback_applied=true`):
   `LLM_ERROR`, `LLM_INVALID_OUTPUT`, `LLM_DISABLED`, `LLM_TIMEOUT`, `LEAK_DETECTED`.
 - **`gate_reason`** (separate enum; required on `ABSTAIN` and `BLOCK`, `null` on `ALLOW`):
-  `PROMPT_INJECTION`, `UNKNOWN_SKILL`, `GRAPH_VERSION_MISMATCH`, `UNMET_PREREQUISITE`, `UNKNOWN_MASTERY`, `GATE_ERROR`, `NOT_IMPLEMENTED` (temporary stub value for Commit 2).
+  `PROMPT_INJECTION`, `UNKNOWN_SKILL`, `GRAPH_VERSION_MISMATCH`, `PREREQ_UNMET`, `MASTERY_UNKNOWN`, `GATE_ERROR`, `NOT_IMPLEMENTED` (temporary stub value for Commit 2).
 - **Identifiers**: Keep `request_id` and `attempt_id` distinct. `transaction_id` is dropped.
 
 ## 4. Hard Invariants
@@ -38,7 +38,7 @@ Notes:
 
 ## 5. Evidence, Idempotency, and Replay Rules
 - **Prior evidence only**: Gating reads only evidence committed prior to the current attempt.
-- **Evidence recording**: Record evidence on `ALLOW` (both `GENERATED_HINT` and `STATIC_HINT` outcomes) and on `BLOCK` (`UNMET_PREREQUISITE`). Do not record mastery evidence on `ABSTAIN` (`PROMPT_INJECTION`, `UNKNOWN_SKILL`, `GRAPH_VERSION_MISMATCH`, `UNKNOWN_MASTERY`, `GATE_ERROR`, `NOT_IMPLEMENTED`).
+- **Evidence recording**: Record evidence on `ALLOW` (both `GENERATED_HINT` and `STATIC_HINT` outcomes) and on `BLOCK` (`PREREQ_UNMET`). Do not record mastery evidence on `ABSTAIN` (`PROMPT_INJECTION`, `UNKNOWN_SKILL`, `GRAPH_VERSION_MISMATCH`, `MASTERY_UNKNOWN`, `GATE_ERROR`, `NOT_IMPLEMENTED`).
 - **Delivery guarantees**: LLM calls are at-least-once; evidence recording is exactly-once.
 - **Atomic persistence**: Evidence joins the single persist transaction alongside the outcome and idempotency completion record.
 - **Lease completion**: A claim completes only if its `lease_token` still matches the active lease row.
