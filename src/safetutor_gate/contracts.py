@@ -1,4 +1,5 @@
 from enum import StrEnum
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -47,6 +48,8 @@ class TutorStepRequest(BaseModel):
     learner_id: str = Field(min_length=1)
     skill_id: str = Field(min_length=1)
     graph_version: str = Field(min_length=1)
+    item_id: str = Field(min_length=1)
+    answer: str = Field(min_length=1)
     prompt: str = Field(min_length=1)
 
 
@@ -115,13 +118,17 @@ class TutorStepResponse(BaseModel):
 
 
 class InFlightResponse(BaseModel):
-    request_id: str
-    attempt_id: str
-    status: str = "IN_FLIGHT"
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str = Field(min_length=1)
+    attempt_id: str = Field(min_length=1)
+    status: Literal["IN_FLIGHT"] = "IN_FLIGHT"
     lease_token: str | None = None
 
 
 class IdempotencyConflictResponse(BaseModel):
-    request_id: str
-    attempt_id: str
-    error: str = "IDEMPOTENCY_CONFLICT"
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str = Field(min_length=1)
+    attempt_id: str = Field(min_length=1)
+    error: Literal["IDEMPOTENCY_CONFLICT"] = "IDEMPOTENCY_CONFLICT"

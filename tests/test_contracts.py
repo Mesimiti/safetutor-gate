@@ -7,6 +7,8 @@ from safetutor_gate.contracts import (
     FallbackReason,
     GateDecision,
     GateReason,
+    IdempotencyConflictResponse,
+    InFlightResponse,
     MasteryState,
     ResponseType,
     TutorStepResponse,
@@ -22,27 +24,24 @@ def _is_valid_according_to_contract(
     fallback_reason: FallbackReason | None,
     gate_reason: GateReason | None,
 ) -> bool:
-    # 1. Fallback reason pairing
-    if fallback_applied and fallback_reason is None:
-        return False
-    if not fallback_applied and fallback_reason is not None:
+    has_fallback = fallback_reason is not None
+    if fallback_applied != has_fallback:
         return False
 
-    # 2. Mastery granted invariant
     if mastery_granted and not (
         gate_decision == GateDecision.ALLOW and mastery_state == MasteryState.MASTERED
     ):
         return False
 
-    # 3. Decision-specific rules from docs/contract.md
     if gate_decision == GateDecision.ALLOW:
         if gate_reason is not None:
             return False
         if mastery_state == MasteryState.UNKNOWN:
             return False
-        if fallback_applied:
-            return response_type == ResponseType.STATIC_HINT
-        return response_type == ResponseType.GENERATED_HINT
+        expected_response = (
+            ResponseType.STATIC_HINT if fallback_applied else ResponseType.GENERATED_HINT
+        )
+        return response_type == expected_response
 
     if gate_decision == GateDecision.ABSTAIN:
         if fallback_applied:
@@ -51,9 +50,9 @@ def _is_valid_according_to_contract(
             return False
         if gate_reason is None or gate_reason == GateReason.PREREQ_UNMET:
             return False
-        if gate_reason == GateReason.MASTERY_UNKNOWN:
-            return mastery_state == MasteryState.UNKNOWN
-        return True
+        return not (
+            gate_reason == GateReason.MASTERY_UNKNOWN and mastery_state != MasteryState.UNKNOWN
+        )
 
     if gate_decision == GateDecision.BLOCK:
         if fallback_applied:
@@ -63,86 +62,6 @@ def _is_valid_according_to_contract(
         return gate_reason == GateReason.PREREQ_UNMET
 
     return False
-
-
-def test_fallback_false_with_reason_is_rejected() -> None:
-    with pytest.raises(ValidationError):
-        TutorStepResponse(
-            request_id="req-1",
-            attempt_id="att-1",
-            gate_decision=GateDecision.ALLOW,
-            response_type=ResponseType.GENERATED_HINT,
-            mastery_state=MasteryState.NOT_MASTERED,
-            mastery_granted=False,
-            fallback_applied=False,
-            fallback_reason=FallbackReason.LLM_ERROR,
-            gate_reason=None,
-            message="Try factoring out the common term.",
-        )
-
-
-def test_abstain_rejects_generated_hint() -> None:
-    with pytest.raises(ValidationError):
-        TutorStepResponse(
-            request_id="req-1",
-            attempt_id="att-1",
-            gate_decision=GateDecision.ABSTAIN,
-            response_type=ResponseType.GENERATED_HINT,
-            mastery_state=MasteryState.UNKNOWN,
-            mastery_granted=False,
-            fallback_applied=False,
-            fallback_reason=None,
-            gate_reason=GateReason.NOT_IMPLEMENTED,
-            message="Abstaining from generated hint.",
-        )
-
-
-def test_allow_rejects_prereq_pointer() -> None:
-    with pytest.raises(ValidationError):
-        TutorStepResponse(
-            request_id="req-1",
-            attempt_id="att-1",
-            gate_decision=GateDecision.ALLOW,
-            response_type=ResponseType.PREREQ_POINTER,
-            mastery_state=MasteryState.NOT_MASTERED,
-            mastery_granted=False,
-            fallback_applied=False,
-            fallback_reason=None,
-            gate_reason=None,
-            message="Prerequisite pointer should not be allowed.",
-        )
-
-
-def test_allow_non_fallback_rejects_static_hint() -> None:
-    with pytest.raises(ValidationError):
-        TutorStepResponse(
-            request_id="req-1",
-            attempt_id="att-1",
-            gate_decision=GateDecision.ALLOW,
-            response_type=ResponseType.STATIC_HINT,
-            mastery_state=MasteryState.NOT_MASTERED,
-            mastery_granted=False,
-            fallback_applied=False,
-            fallback_reason=None,
-            gate_reason=None,
-            message="Static hint requires fallback_applied=True.",
-        )
-
-
-def test_block_rejects_gate_error() -> None:
-    with pytest.raises(ValidationError):
-        TutorStepResponse(
-            request_id="req-1",
-            attempt_id="att-1",
-            gate_decision=GateDecision.BLOCK,
-            response_type=ResponseType.PREREQ_POINTER,
-            mastery_state=MasteryState.NOT_MASTERED,
-            mastery_granted=False,
-            fallback_applied=False,
-            fallback_reason=None,
-            gate_reason=GateReason.GATE_ERROR,
-            message="BLOCK should not use GATE_ERROR.",
-        )
 
 
 def test_response_invariants_exhaustive_truth_table() -> None:
@@ -222,3 +141,74 @@ def test_response_invariants_exhaustive_truth_table() -> None:
         f"wrongly_rejected={len(wrongly_rejected)} "
         f"(sample={wrongly_rejected[:5]})"
     )
+
+
+def test_inflight_response_rejects_unknown_field() -> None:
+    with pytest.raises(ValidationError):
+        InFlightResponse(
+            request_id="req-1",
+            attempt_id="att-1",
+            unexpected_field="leak",
+        )
+
+
+def test_idempotency_conflict_rejects_unknown_field() -> None:
+    with pytest.raises(ValidationError):
+        IdempotencyConflictResponse(
+            request_id="req-1",
+            attempt_id="att-1",
+            unexpected_field="leak",
+        )
+
+
+def test_inflight_and_conflict_reject_empty_ids() -> None:
+    with pytest.raises(ValidationError):
+        InFlightResponse(request_id="", attempt_id="att-1")
+    with pytest.raises(ValidationError):
+        InFlightResponse(request_id="req-1", attempt_id="")
+    with pytest.raises(ValidationError):
+        IdempotencyConflictResponse(request_id="", attempt_id="att-1")
+    with pytest.raises(ValidationError):
+        IdempotencyConflictResponse(request_id="req-1", attempt_id="")
+
+
+def test_inflight_and_conflict_reject_wrong_status_or_error_literal() -> None:
+    with pytest.raises(ValidationError):
+        InFlightResponse(request_id="req-1", attempt_id="att-1", status="DONE")
+    with pytest.raises(ValidationError):
+        IdempotencyConflictResponse(request_id="req-1", attempt_id="att-1", error="OTHER_ERROR")
+
+
+def test_tutor_step_request_accepts_item_id_and_answer() -> None:
+    from safetutor_gate.contracts import TutorStepRequest
+
+    req = TutorStepRequest(
+        request_id="req-1",
+        attempt_id="att-1",
+        learner_id="learner-1",
+        skill_id="skill-1",
+        graph_version="v1",
+        prompt="Explain factoring.",
+        item_id="item-1",
+        answer="x = 2",
+    )
+    assert req.item_id == "item-1"
+    assert req.answer == "x = 2"
+
+
+def test_tutor_step_request_requires_item_id_and_answer() -> None:
+    from safetutor_gate.contracts import TutorStepRequest
+
+    with pytest.raises(ValidationError) as exc_info:
+        TutorStepRequest(
+            request_id="req-1",
+            attempt_id="att-1",
+            learner_id="learner-1",
+            skill_id="skill-1",
+            graph_version="v1",
+            prompt="Explain factoring.",
+        )
+    errors = exc_info.value.errors()
+    missing_locs = {err["loc"] for err in errors if err["type"] == "missing"}
+    assert ("item_id",) in missing_locs
+    assert ("answer",) in missing_locs
