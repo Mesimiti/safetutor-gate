@@ -1,5 +1,4 @@
 from enum import StrEnum
-from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -75,19 +74,29 @@ class TutorStepResponse(BaseModel):
         if self.gate_decision == GateDecision.ALLOW:
             if self.gate_reason is not None:
                 raise ValueError("gate_reason must be null when gate_decision is ALLOW")
+            if self.response_type == ResponseType.PREREQ_POINTER:
+                raise ValueError("ALLOW must not use PREREQ_POINTER")
             if self.fallback_applied and self.response_type != ResponseType.STATIC_HINT:
                 raise ValueError("fallback on ALLOW must use STATIC_HINT")
+            if not self.fallback_applied and self.response_type != ResponseType.GENERATED_HINT:
+                raise ValueError("non-fallback ALLOW must use GENERATED_HINT")
         else:
             if self.gate_reason is None:
                 raise ValueError("gate_reason is required for ABSTAIN and BLOCK")
             if self.fallback_applied:
                 raise ValueError("fallback_applied must be false for ABSTAIN and BLOCK")
 
+        if self.gate_decision == GateDecision.BLOCK:
+            if self.response_type != ResponseType.PREREQ_POINTER:
+                raise ValueError("BLOCK must use PREREQ_POINTER")
+            if self.gate_reason == GateReason.GATE_ERROR:
+                raise ValueError("BLOCK must not use GATE_ERROR")
+
         if (
-            self.gate_decision == GateDecision.BLOCK
-            and self.response_type != ResponseType.PREREQ_POINTER
+            self.gate_decision == GateDecision.ABSTAIN
+            and self.response_type == ResponseType.GENERATED_HINT
         ):
-            raise ValueError("BLOCK must use PREREQ_POINTER")
+            raise ValueError("ABSTAIN must not use GENERATED_HINT")
 
         if self.mastery_granted and not (
             self.gate_decision == GateDecision.ALLOW and self.mastery_state == MasteryState.MASTERED
@@ -101,17 +110,13 @@ class TutorStepResponse(BaseModel):
 
 
 class InFlightResponse(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    request_id: str = Field(min_length=1)
-    attempt_id: str = Field(min_length=1)
-    status: Literal["IN_FLIGHT"] = "IN_FLIGHT"
+    request_id: str
+    attempt_id: str
+    status: str = "IN_FLIGHT"
     lease_token: str | None = None
 
 
 class IdempotencyConflictResponse(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    request_id: str = Field(min_length=1)
-    attempt_id: str = Field(min_length=1)
-    error: Literal["IDEMPOTENCY_CONFLICT"] = "IDEMPOTENCY_CONFLICT"
+    request_id: str
+    attempt_id: str
+    error: str = "IDEMPOTENCY_CONFLICT"
