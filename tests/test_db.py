@@ -117,6 +117,7 @@ def test_expired_lease_takeover_and_stale_completion_noop(tmp_path: Path) -> Non
             lease_token="tok-old",
             response_payload={"request_id": "req-old", "attempt_id": "att-1"},
             skill_id="skill-1",
+            correctness=1,
             gate_decision="ALLOW",
             gate_reason=None,
             policy_version_id="pol-1",
@@ -157,6 +158,7 @@ def test_rollback_on_failure_and_cross_learner_attempt_reuse(tmp_path: Path) -> 
                 lease_token="tok-learner-1",
                 response_payload={"request_id": "req-1", "attempt_id": "shared-attempt"},
                 skill_id="skill-1",
+                correctness=1,
                 gate_decision="ALLOW",
                 gate_reason=None,
                 policy_version_id="pol-1",
@@ -178,16 +180,16 @@ def test_rollback_on_failure_and_cross_learner_attempt_reuse(tmp_path: Path) -> 
             conn.execute(
                 """
                 INSERT INTO mastery_evidence (
-                    learner_id, attempt_id, skill_id, gate_decision, gate_reason, recorded_at_utc
-                ) VALUES ('learner-1', 'att-x', 'skill-1', 'ABSTAIN', 'GATE_ERROR', '2026-12-31T10:02:00.000000Z')
+                    learner_id, attempt_id, skill_id, correctness, gate_decision, gate_reason, recorded_at_utc
+                ) VALUES ('learner-1', 'att-x', 'skill-1', 0, 'ABSTAIN', 'GATE_ERROR', '2026-12-31T10:02:00.000000Z')
                 """
             )
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute(
                 """
                 INSERT INTO mastery_evidence (
-                    learner_id, attempt_id, skill_id, gate_decision, gate_reason, recorded_at_utc
-                ) VALUES ('learner-1', 'att-y', 'skill-1', 'BLOCK', 'MASTERY_UNKNOWN', '2026-12-31T10:03:00.000000Z')
+                    learner_id, attempt_id, skill_id, correctness, gate_decision, gate_reason, recorded_at_utc
+                ) VALUES ('learner-1', 'att-y', 'skill-1', 0, 'BLOCK', 'MASTERY_UNKNOWN', '2026-12-31T10:03:00.000000Z')
                 """
             )
     finally:
@@ -219,6 +221,7 @@ def test_abstain_mastery_unknown_records_evidence(tmp_path: Path) -> None:
             lease_token="tok-cold-1",
             response_payload={"request_id": "req-cold-1", "attempt_id": "att-cold-1"},
             skill_id="skill-1",
+            correctness=0,
             gate_decision="ABSTAIN",
             gate_reason="MASTERY_UNKNOWN",
             policy_version_id="pol-1",
@@ -253,8 +256,8 @@ def test_mastery_evidence_check_rejects_invalid_combinations(
             conn.execute(
                 """
                 INSERT INTO mastery_evidence (
-                    learner_id, attempt_id, skill_id, gate_decision, gate_reason, recorded_at_utc
-                ) VALUES ('learner-chk', 'att-chk', 'skill-1', ?, ?, '2026-12-31T10:00:00.000000Z')
+                    learner_id, attempt_id, skill_id, correctness, gate_decision, gate_reason, recorded_at_utc
+                ) VALUES ('learner-chk', 'att-chk', 'skill-1', 1, ?, ?, '2026-12-31T10:00:00.000000Z')
                 """,
                 (gate_decision, gate_reason),
             )
@@ -300,6 +303,7 @@ def test_expired_lease_takeover_with_new_key_can_complete(tmp_path: Path) -> Non
             lease_token="tok-new",
             response_payload={"request_id": "req-new", "attempt_id": "att-tk"},
             skill_id="skill-1",
+            correctness=1,
             gate_decision="ALLOW",
             gate_reason=None,
             policy_version_id="pol-1",
@@ -309,5 +313,53 @@ def test_expired_lease_takeover_with_new_key_can_complete(tmp_path: Path) -> Non
         assert ok is True
         assert conn.execute("SELECT COUNT(*) FROM attempts").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM mastery_evidence").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def test_mastery_evidence_correctness_check_and_roundtrip(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "gate.db")
+    try:
+        init_schema(conn)
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                """
+                INSERT INTO mastery_evidence (
+                    learner_id, attempt_id, skill_id, correctness, gate_decision, gate_reason, recorded_at_utc
+                ) VALUES ('learner-c', 'att-c1', 'skill-1', 2, 'ALLOW', NULL, '2026-12-31T10:00:00.000000Z')
+                """
+            )
+        claim = claim_idempotency(
+            conn,
+            idempotency_key="idem-c2",
+            learner_id="learner-c",
+            attempt_id="att-c2",
+            request_hmac="hmac-c2",
+            lease_token="tok-c2",
+            lease_expires_at_utc="2026-12-31T11:00:00.000000Z",
+            now_utc="2026-12-31T10:00:00.000000Z",
+        )
+        assert claim.status == "ACQUIRED"
+        ok = complete_attempt_atomic(
+            conn,
+            idempotency_key="idem-c2",
+            learner_id="learner-c",
+            attempt_id="att-c2",
+            request_hmac="hmac-c2",
+            lease_token="tok-c2",
+            response_payload={"request_id": "req-c2", "attempt_id": "att-c2"},
+            skill_id="skill-1",
+            correctness=0,
+            gate_decision="ALLOW",
+            gate_reason=None,
+            policy_version_id="pol-1",
+            record_evidence=True,
+            now_utc="2026-12-31T10:01:00.000000Z",
+        )
+        assert ok is True
+        row = conn.execute(
+            "SELECT correctness FROM mastery_evidence WHERE learner_id = 'learner-c' AND attempt_id = 'att-c2'"
+        ).fetchone()
+        assert row["correctness"] == 0
     finally:
         conn.close()

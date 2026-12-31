@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS mastery_evidence (
     learner_id TEXT NOT NULL,
     attempt_id TEXT NOT NULL,
     skill_id TEXT NOT NULL,
+    correctness INTEGER NOT NULL CHECK (correctness IN (0, 1)),
     gate_decision TEXT NOT NULL CHECK (gate_decision IN ('ALLOW', 'ABSTAIN')),
     gate_reason TEXT,
     recorded_at_utc TEXT NOT NULL,
@@ -240,6 +241,7 @@ def complete_attempt_atomic(
     lease_token: str,
     response_payload: dict[str, Any],
     skill_id: str,
+    correctness: int,
     gate_decision: str,
     gate_reason: str | None,
     policy_version_id: str | None,
@@ -279,10 +281,18 @@ def complete_attempt_atomic(
             conn.execute(
                 """
                 INSERT INTO mastery_evidence (
-                    learner_id, attempt_id, skill_id, gate_decision, gate_reason, recorded_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    learner_id, attempt_id, skill_id, correctness, gate_decision, gate_reason, recorded_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (learner_id, attempt_id, skill_id, gate_decision, gate_reason, now_utc),
+                (
+                    learner_id,
+                    attempt_id,
+                    skill_id,
+                    correctness,
+                    gate_decision,
+                    gate_reason,
+                    now_utc,
+                ),
             )
 
         conn.execute(
