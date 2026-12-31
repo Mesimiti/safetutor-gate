@@ -185,3 +185,65 @@ def test_prompt_injection_persists_aligned_decision_and_redacts_audit(tmp_path: 
         assert lease_marker not in joined
     finally:
         conn.close()
+
+
+def test_expired_lease_recovery_replay_and_conflict_e2e(tmp_path: Path) -> None:
+    import sqlite3
+
+    from safetutor_gate.contracts import compute_request_hmac
+    from safetutor_gate.db import connect, init_schema
+
+    db_path = tmp_path / "gate_recovery.db"
+    secret = "dev-test-secret"
+    stale_token = "stale-lease-token-d46"
+    body = _payload(attempt_id="att-rec-1")
+    hmac_val = compute_request_hmac(body, secret=secret)
+
+    # Seed an expired IN_FLIGHT lease owned by a crashed worker
+    conn = connect(db_path)
+    try:
+        init_schema(conn)
+        claim = claim_idempotency(
+            conn,
+            idempotency_key="idem-rec-1",
+            learner_id="learner-api-1",
+            attempt_id="att-rec-1",
+            request_hmac=hmac_val,
+            lease_token=stale_token,
+            lease_expires_at_utc="2020-01-01T00:00:00.000000Z",
+            now_utc="2019-12-31T23:59:00.000000Z",
+        )
+        assert claim.status == "ACQUIRED"
+    finally:
+        conn.close()
+
+    client = TestClient(
+        create_app(config={"SAFETUTOR_DB_PATH": str(db_path), "SAFETUTOR_HMAC_SECRET": secret})
+    )
+    headers = {"Idempotency-Key": "idem-rec-1"}
+
+    # 1. Takeover & complete via API
+    r1 = client.post("/tutor-step", headers=headers, json=body)
+    assert r1.status_code == 200
+    assert stale_token not in r1.text
+    assert secret not in r1.text
+
+    # 2. Retry replays exact response
+    r2 = client.post("/tutor-step", headers=headers, json={**body, "request_id": "req-rec-2"})
+    assert r2.status_code == 200
+    assert r2.json() == r1.json()
+
+    # 3. Mutated semantic field -> 409 CONFLICT
+    r3 = client.post("/tutor-step", headers=headers, json={**body, "answer": "999"})
+    assert r3.status_code == 409
+    assert r3.json()["error"] == "IDEMPOTENCY_CONFLICT"
+
+    # 4. Verify audit trail does not leak stale token or HMAC secret
+    raw = sqlite3.connect(db_path)
+    try:
+        rows = raw.execute("SELECT payload_json FROM audit_events").fetchall()
+        joined = "\n".join(str(r[0]) for r in rows)
+        assert stale_token not in joined
+        assert secret not in joined
+    finally:
+        raw.close()
