@@ -354,9 +354,18 @@ def complete_attempt_atomic(
               AND learner_id = ?
               AND attempt_id = ?
               AND lease_token = ?
+              AND request_hmac = ?
               AND state = 'IN_FLIGHT'
             """,
-            (serialized, now_utc, idempotency_key, learner_id, attempt_id, lease_token),
+            (
+                serialized,
+                now_utc,
+                idempotency_key,
+                learner_id,
+                attempt_id,
+                lease_token,
+                request_hmac,
+            ),
         )
         if cur.rowcount != 1:
             conn.execute("ROLLBACK;")

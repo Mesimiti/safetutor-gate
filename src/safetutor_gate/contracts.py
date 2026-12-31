@@ -131,3 +131,32 @@ class IdempotencyConflictResponse(BaseModel):
     request_id: str = Field(min_length=1)
     attempt_id: str = Field(min_length=1)
     error: Literal["IDEMPOTENCY_CONFLICT"] = "IDEMPOTENCY_CONFLICT"
+
+
+_FINGERPRINT_FIELDS = (
+    "learner_id",
+    "attempt_id",
+    "skill_id",
+    "graph_version",
+    "item_id",
+    "answer",
+    "prompt",
+)
+
+
+def compute_request_hmac(payload: dict[str, object], *, secret: str) -> str:
+    import hashlib
+    import hmac
+    import json
+
+    if not isinstance(secret, str) or not secret.strip():
+        raise ValueError("secret must be a non-empty string")
+
+    canonical_obj = {field: payload.get(field) for field in _FINGERPRINT_FIELDS}
+    canonical_bytes = json.dumps(
+        canonical_obj,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hmac.new(secret.encode("utf-8"), canonical_bytes, hashlib.sha256).hexdigest()
