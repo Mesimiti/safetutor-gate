@@ -202,17 +202,42 @@ def claim_idempotency(
 ) -> LeaseClaim:
     conn.execute("BEGIN IMMEDIATE;")
     try:
-        row = conn.execute(
+        by_key = conn.execute(
             """
-            SELECT idempotency_key, request_hmac, lease_token, state, lease_expires_at_utc, response_json
+            SELECT idempotency_key, learner_id, attempt_id, request_hmac, lease_token,
+                   state, lease_expires_at_utc, response_json
             FROM idempotency_leases
-            WHERE idempotency_key = ? OR (learner_id = ? AND attempt_id = ?)
+            WHERE idempotency_key = ?
             """,
-            (idempotency_key, learner_id, attempt_id),
+            (idempotency_key,),
         ).fetchone()
 
+        by_attempt = conn.execute(
+            """
+            SELECT idempotency_key, learner_id, attempt_id, request_hmac, lease_token,
+                   state, lease_expires_at_utc, response_json
+            FROM idempotency_leases
+            WHERE learner_id = ? AND attempt_id = ?
+            """,
+            (learner_id, attempt_id),
+        ).fetchone()
+
+        if (
+            by_key is not None
+            and by_attempt is not None
+            and by_key["idempotency_key"] != by_attempt["idempotency_key"]
+        ):
+            conn.execute("COMMIT;")
+            return LeaseClaim(status="CONFLICT")
+
+        row = by_key if by_key is not None else by_attempt
+
         if row is not None:
-            if row["request_hmac"] != request_hmac:
+            if (
+                row["learner_id"] != learner_id
+                or row["attempt_id"] != attempt_id
+                or row["request_hmac"] != request_hmac
+            ):
                 conn.execute("COMMIT;")
                 return LeaseClaim(status="CONFLICT")
             if row["state"] == "COMPLETED":
@@ -251,7 +276,9 @@ def claim_idempotency(
                             learner_id,
                             attempt_id,
                             idempotency_key,
-                            json.dumps({"lease_token": lease_token}, sort_keys=True),
+                            json.dumps(
+                                {"lease_expires_at_utc": lease_expires_at_utc}, sort_keys=True
+                            ),
                             now_utc,
                         ),
                     )

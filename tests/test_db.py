@@ -403,3 +403,76 @@ def test_policy_versions_immutable_and_active_pointer_audited(tmp_path: Path) ->
         assert flips[1]["policy_version_id"] == "pol-2"
     finally:
         conn.close()
+
+
+def test_claim_split_key_attempt_collision_and_audit_immutability(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "gate.db")
+    try:
+        init_schema(conn)
+        first = claim_idempotency(
+            conn,
+            idempotency_key="idem-a",
+            learner_id="learner-a",
+            attempt_id="att-a",
+            request_hmac="hmac-a",
+            lease_token="tok-a",
+            lease_expires_at_utc="2026-12-31T10:00:00.000000Z",
+            now_utc="2026-12-31T09:59:00.000000Z",
+        )
+        assert first.status == "ACQUIRED"
+
+        # Distinct key + distinct attempt establishes a second lease row for split testing.
+        second = claim_idempotency(
+            conn,
+            idempotency_key="idem-b",
+            learner_id="learner-a",
+            attempt_id="att-b",
+            request_hmac="hmac-b",
+            lease_token="tok-b",
+            lease_expires_at_utc="2026-12-31T11:00:00.000000Z",
+            now_utc="2026-12-31T10:00:00.000000Z",
+        )
+        assert second.status == "ACQUIRED"
+
+        # Key matches existing row (idem-a -> att-a), attempt matches another row (att-b) -> 409 CONFLICT.
+        split = claim_idempotency(
+            conn,
+            idempotency_key="idem-a",
+            learner_id="learner-a",
+            attempt_id="att-b",
+            request_hmac="hmac-a",
+            lease_token="tok-split",
+            lease_expires_at_utc="2026-12-31T11:00:00.000000Z",
+            now_utc="2026-12-31T10:01:00.000000Z",
+        )
+        assert split.status == "CONFLICT"
+
+        # Takeover logs LEASE_TAKEOVER without leaking lease_token in payload_json.
+        takeover = claim_idempotency(
+            conn,
+            idempotency_key="idem-a-v2",
+            learner_id="learner-a",
+            attempt_id="att-a",
+            request_hmac="hmac-a",
+            lease_token="tok-a-v2",
+            lease_expires_at_utc="2026-12-31T11:30:00.000000Z",
+            now_utc="2026-12-31T10:05:00.000000Z",
+        )
+        assert takeover.status == "ACQUIRED"
+
+        audit_row = conn.execute(
+            "SELECT id, payload_json FROM audit_events WHERE event_type = 'LEASE_TAKEOVER' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        assert audit_row is not None
+        assert "tok-a-v2" not in audit_row["payload_json"]
+        assert "lease_token" not in audit_row["payload_json"]
+
+        # audit_events rejects UPDATE and DELETE.
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "UPDATE audit_events SET event_type = 'TAMPERED' WHERE id = ?", (audit_row["id"],)
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("DELETE FROM audit_events WHERE id = ?", (audit_row["id"],))
+    finally:
+        conn.close()
