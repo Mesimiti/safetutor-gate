@@ -123,7 +123,6 @@ class InFlightResponse(BaseModel):
     request_id: str = Field(min_length=1)
     attempt_id: str = Field(min_length=1)
     status: Literal["IN_FLIGHT"] = "IN_FLIGHT"
-    lease_token: str | None = None
 
 
 class IdempotencyConflictResponse(BaseModel):
