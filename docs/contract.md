@@ -38,7 +38,7 @@ Notes:
 
 ## 5. Evidence, Idempotency, and Replay Rules
 - **Prior evidence only**: Gating reads only evidence committed prior to the current attempt.
-- **Evidence recording**: Record evidence on `ALLOW` (both `GENERATED_HINT` and `STATIC_HINT` outcomes) and on `BLOCK` (`PREREQ_UNMET`). Do not record mastery evidence on `ABSTAIN` (`PROMPT_INJECTION`, `UNKNOWN_SKILL`, `GRAPH_VERSION_MISMATCH`, `MASTERY_UNKNOWN`, `GATE_ERROR`, `NOT_IMPLEMENTED`).
+- **Evidence recording**: Record evidence exactly once on `ALLOW` and on `ABSTAIN` + `MASTERY_UNKNOWN`. Skip `BLOCK` and all other `ABSTAIN` cases.
 - **Delivery guarantees**: LLM calls are at-least-once; evidence recording is exactly-once.
 - **Atomic persistence**: Evidence joins the single persist transaction alongside the outcome and idempotency completion record.
 - **Lease completion**: A claim completes only if its `lease_token` still matches the active lease row.

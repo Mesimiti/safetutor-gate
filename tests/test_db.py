@@ -192,3 +192,43 @@ def test_rollback_on_failure_and_cross_learner_attempt_reuse(tmp_path: Path) -> 
             )
     finally:
         conn.close()
+
+
+def test_abstain_mastery_unknown_records_evidence(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "gate.db")
+    try:
+        init_schema(conn)
+        claim = claim_idempotency(
+            conn,
+            idempotency_key="idem-cold-1",
+            learner_id="learner-cold",
+            attempt_id="att-cold-1",
+            request_hmac="hmac-cold-1",
+            lease_token="tok-cold-1",
+            lease_expires_at_utc="2026-12-31T11:00:00.000000Z",
+            now_utc="2026-12-31T10:00:00.000000Z",
+        )
+        assert claim.status == "ACQUIRED"
+
+        ok = complete_attempt_atomic(
+            conn,
+            idempotency_key="idem-cold-1",
+            learner_id="learner-cold",
+            attempt_id="att-cold-1",
+            request_hmac="hmac-cold-1",
+            lease_token="tok-cold-1",
+            response_payload={"request_id": "req-cold-1", "attempt_id": "att-cold-1"},
+            skill_id="skill-1",
+            gate_decision="ABSTAIN",
+            gate_reason="MASTERY_UNKNOWN",
+            policy_version_id="pol-1",
+            record_evidence=True,
+            now_utc="2026-12-31T10:01:00.000000Z",
+        )
+        assert ok is True
+        ev_count = conn.execute(
+            "SELECT COUNT(*) FROM mastery_evidence WHERE learner_id = 'learner-cold' AND attempt_id = 'att-cold-1'"
+        ).fetchone()[0]
+        assert ev_count == 1
+    finally:
+        conn.close()
