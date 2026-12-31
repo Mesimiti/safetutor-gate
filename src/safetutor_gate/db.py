@@ -40,8 +40,8 @@ CREATE TABLE IF NOT EXISTS mastery_evidence (
     gate_reason TEXT,
     recorded_at_utc TEXT NOT NULL,
     CHECK (
-        gate_decision = 'ALLOW'
-        OR (gate_decision = 'ABSTAIN' AND gate_reason = 'MASTERY_UNKNOWN')
+        (gate_decision = 'ALLOW' AND gate_reason IS NULL)
+        OR (gate_decision = 'ABSTAIN' AND gate_reason IS 'MASTERY_UNKNOWN')
     ),
     UNIQUE (learner_id, attempt_id)
 );

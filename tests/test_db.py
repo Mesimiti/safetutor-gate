@@ -232,3 +232,31 @@ def test_abstain_mastery_unknown_records_evidence(tmp_path: Path) -> None:
         assert ev_count == 1
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize(
+    ("gate_decision", "gate_reason"),
+    [
+        ("ABSTAIN", None),
+        ("ALLOW", "GATE_ERROR"),
+    ],
+)
+def test_mastery_evidence_check_rejects_invalid_combinations(
+    tmp_path: Path,
+    gate_decision: str,
+    gate_reason: str | None,
+) -> None:
+    conn = connect(tmp_path / "gate.db")
+    try:
+        init_schema(conn)
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                """
+                INSERT INTO mastery_evidence (
+                    learner_id, attempt_id, skill_id, gate_decision, gate_reason, recorded_at_utc
+                ) VALUES ('learner-chk', 'att-chk', 'skill-1', ?, ?, '2026-12-31T10:00:00.000000Z')
+                """,
+                (gate_decision, gate_reason),
+            )
+    finally:
+        conn.close()
