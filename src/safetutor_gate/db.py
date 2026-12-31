@@ -100,6 +100,7 @@ class LeaseClaim:
     status: str  # "ACQUIRED" | "IN_FLIGHT" | "CONFLICT" | "REPLAY"
     lease_token: str | None = None
     response_payload: dict[str, Any] | None = None
+    idempotency_key: str | None = None
 
 
 def connect(db_path: str | Path) -> sqlite3.Connection:
@@ -248,14 +249,13 @@ def claim_idempotency(
                 cur = conn.execute(
                     """
                     UPDATE idempotency_leases
-                    SET idempotency_key = ?, lease_token = ?, lease_expires_at_utc = ?, updated_at_utc = ?
+                    SET lease_token = ?, lease_expires_at_utc = ?, updated_at_utc = ?
                     WHERE idempotency_key = ?
                       AND state = 'IN_FLIGHT'
                       AND request_hmac = ?
                       AND lease_expires_at_utc <= ?
                     """,
                     (
-                        idempotency_key,
                         lease_token,
                         lease_expires_at_utc,
                         now_utc,
@@ -275,7 +275,7 @@ def claim_idempotency(
                         (
                             learner_id,
                             attempt_id,
-                            idempotency_key,
+                            row["idempotency_key"],
                             json.dumps(
                                 {"lease_expires_at_utc": lease_expires_at_utc}, sort_keys=True
                             ),
@@ -283,7 +283,11 @@ def claim_idempotency(
                         ),
                     )
                     conn.execute("COMMIT;")
-                    return LeaseClaim(status="ACQUIRED", lease_token=lease_token)
+                    return LeaseClaim(
+                        status="ACQUIRED",
+                        lease_token=lease_token,
+                        idempotency_key=row["idempotency_key"],
+                    )
             conn.execute("COMMIT;")
             return LeaseClaim(status="IN_FLIGHT")
 
@@ -307,7 +311,9 @@ def claim_idempotency(
             ),
         )
         conn.execute("COMMIT;")
-        return LeaseClaim(status="ACQUIRED", lease_token=lease_token)
+        return LeaseClaim(
+            status="ACQUIRED", lease_token=lease_token, idempotency_key=idempotency_key
+        )
     except sqlite3.IntegrityError:
         conn.execute("ROLLBACK;")
         return LeaseClaim(status="CONFLICT")

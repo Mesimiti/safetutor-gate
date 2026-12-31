@@ -300,9 +300,10 @@ def test_expired_lease_takeover_with_new_key_can_complete(tmp_path: Path) -> Non
         assert takeover.status == "ACQUIRED"
         assert takeover.lease_token == "tok-new"
 
+        assert takeover.idempotency_key == "idem-old"
         ok = complete_attempt_atomic(
             conn,
-            idempotency_key="idem-new",
+            idempotency_key=takeover.idempotency_key or "idem-old",
             learner_id="learner-tk",
             attempt_id="att-tk",
             request_hmac="hmac-tk",
@@ -474,5 +475,127 @@ def test_claim_split_key_attempt_collision_and_audit_immutability(tmp_path: Path
             )
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute("DELETE FROM audit_events WHERE id = ?", (audit_row["id"],))
+    finally:
+        conn.close()
+
+
+def test_takeover_preserves_old_key_against_reuse(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "gate.db")
+    try:
+        init_schema(conn)
+        first = claim_idempotency(
+            conn,
+            idempotency_key="idem-old-keep",
+            learner_id="learner-keep",
+            attempt_id="att-keep-1",
+            request_hmac="hmac-keep-1",
+            lease_token="tok-keep-1",
+            lease_expires_at_utc="2026-12-31T10:00:00.000000Z",
+            now_utc="2026-12-31T09:59:00.000000Z",
+        )
+        assert first.status == "ACQUIRED"
+
+        takeover = claim_idempotency(
+            conn,
+            idempotency_key="idem-new-keep",
+            learner_id="learner-keep",
+            attempt_id="att-keep-1",
+            request_hmac="hmac-keep-1",
+            lease_token="tok-keep-2",
+            lease_expires_at_utc="2026-12-31T11:00:00.000000Z",
+            now_utc="2026-12-31T10:05:00.000000Z",
+        )
+        assert takeover.status == "ACQUIRED"
+
+        reused_old = claim_idempotency(
+            conn,
+            idempotency_key="idem-old-keep",
+            learner_id="learner-keep",
+            attempt_id="att-keep-2",
+            request_hmac="hmac-keep-2",
+            lease_token="tok-keep-3",
+            lease_expires_at_utc="2026-12-31T11:30:00.000000Z",
+            now_utc="2026-12-31T10:06:00.000000Z",
+        )
+        assert reused_old.status == "CONFLICT"
+    finally:
+        conn.close()
+
+
+def test_fresh_claim_sets_idempotency_key_and_replacement_key_replays(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "gate.db")
+    try:
+        init_schema(conn)
+        first = claim_idempotency(
+            conn,
+            idempotency_key="idem-fresh-1",
+            learner_id="learner-r",
+            attempt_id="att-r-1",
+            request_hmac="hmac-r-1",
+            lease_token="tok-r-1",
+            lease_expires_at_utc="2026-12-31T10:00:00.000000Z",
+            now_utc="2026-12-31T09:59:00.000000Z",
+        )
+        assert first.status == "ACQUIRED"
+        assert first.idempotency_key == "idem-fresh-1"
+
+        takeover = claim_idempotency(
+            conn,
+            idempotency_key="idem-replacement-1",
+            learner_id="learner-r",
+            attempt_id="att-r-1",
+            request_hmac="hmac-r-1",
+            lease_token="tok-r-2",
+            lease_expires_at_utc="2026-12-31T11:00:00.000000Z",
+            now_utc="2026-12-31T10:05:00.000000Z",
+        )
+        assert takeover.status == "ACQUIRED"
+        assert takeover.idempotency_key == "idem-fresh-1"
+
+        # Replacement key with same attempt & HMAC sees IN_FLIGHT while leased
+        inflight = claim_idempotency(
+            conn,
+            idempotency_key="idem-replacement-1",
+            learner_id="learner-r",
+            attempt_id="att-r-1",
+            request_hmac="hmac-r-1",
+            lease_token="tok-r-3",
+            lease_expires_at_utc="2026-12-31T12:00:00.000000Z",
+            now_utc="2026-12-31T10:06:00.000000Z",
+        )
+        assert inflight.status == "IN_FLIGHT"
+
+        # Complete using the preserved original idempotency_key
+        ok = complete_attempt_atomic(
+            conn,
+            idempotency_key=takeover.idempotency_key or "idem-fresh-1",
+            learner_id="learner-r",
+            attempt_id="att-r-1",
+            request_hmac="hmac-r-1",
+            lease_token="tok-r-2",
+            response_payload={"request_id": "req-r-1", "attempt_id": "att-r-1"},
+            skill_id="skill-1",
+            correctness=1,
+            gate_decision="ALLOW",
+            gate_reason=None,
+            policy_version_id="pol-1",
+            record_evidence=True,
+            now_utc="2026-12-31T10:07:00.000000Z",
+        )
+        assert ok is True
+
+        # Replacement key with same attempt & HMAC now replays completed payload
+        replay = claim_idempotency(
+            conn,
+            idempotency_key="idem-replacement-1",
+            learner_id="learner-r",
+            attempt_id="att-r-1",
+            request_hmac="hmac-r-1",
+            lease_token="tok-r-4",
+            lease_expires_at_utc="2026-12-31T13:00:00.000000Z",
+            now_utc="2026-12-31T10:08:00.000000Z",
+        )
+        assert replay.status == "REPLAY"
+        assert replay.response_payload == {"request_id": "req-r-1", "attempt_id": "att-r-1"}
     finally:
         conn.close()
