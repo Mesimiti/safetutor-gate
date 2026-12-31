@@ -144,7 +144,7 @@ _FINGERPRINT_FIELDS = (
 )
 
 
-def compute_request_hmac(payload: dict[str, object], *, secret: str) -> str:
+def compute_request_hmac(payload: "TutorStepRequest | dict[str, object]", *, secret: str) -> str:
     import hashlib
     import hmac
     import json
@@ -152,7 +152,8 @@ def compute_request_hmac(payload: dict[str, object], *, secret: str) -> str:
     if not isinstance(secret, str) or not secret.strip():
         raise ValueError("secret must be a non-empty string")
 
-    canonical_obj = {field: payload.get(field) for field in _FINGERPRINT_FIELDS}
+    data = payload.model_dump() if hasattr(payload, "model_dump") else payload
+    canonical_obj = {field: data.get(field) for field in _FINGERPRINT_FIELDS}
     canonical_bytes = json.dumps(
         canonical_obj,
         sort_keys=True,
