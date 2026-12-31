@@ -53,3 +53,8 @@ Notes:
 - Any update to the mutable active-version pointer must write an audit row in the same transaction.
 - Store timestamps as microsecond UTC.
 - **Idempotency conflicts (`409`)**: Return `409` whenever the request fingerprint mismatches an existing lease or completed record, whether still in-flight or after lease expiry (no takeover on mismatch).
+
+### Takeover & M3 Mastery Rules
+- After a takeover, the lease keeps its original `Idempotency-Key`. A replacement key is not reserved: it is matched only through `(learner_id, attempt_id)`.
+- `ALLOW` never has mastery `UNKNOWN`.
+- `ABSTAIN` with reason `MASTERY_UNKNOWN` requires mastery `UNKNOWN`.
