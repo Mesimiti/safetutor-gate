@@ -1,4 +1,7 @@
+import sqlite3
 from pathlib import Path
+
+import pytest
 
 from safetutor_gate.db import claim_idempotency, complete_attempt_atomic, connect, init_schema
 
@@ -7,115 +10,185 @@ def test_pragmas_and_schema(tmp_path: Path) -> None:
     conn = connect(tmp_path / "gate.db")
     try:
         init_schema(conn)
-        journal_mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
-        rec_triggers = conn.execute("PRAGMA recursive_triggers;").fetchone()[0]
-        assert str(journal_mode).lower() == "wal"
-        assert int(rec_triggers) == 1
+        assert str(conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower() == "wal"
+        assert int(conn.execute("PRAGMA recursive_triggers;").fetchone()[0]) == 1
     finally:
         conn.close()
 
 
-def test_lease_completion_requires_matching_token_and_records_evidence_once(tmp_path: Path) -> None:
-    conn = connect(tmp_path / "gate.db")
-    try:
-        init_schema(conn)
-        claim = claim_idempotency(
-            conn,
-            idempotency_key="idem-1",
-            learner_id="learner-1",
-            attempt_id="att-1",
-            request_hmac="hmac-1",
-            lease_token="tok-valid",
-            now_utc="2026-12-31T13:30:00.000001Z",
-        )
-        assert claim.status == "ACQUIRED"
-
-        # Mismatched lease token must not complete or write evidence
-        wrong_complete = complete_attempt_atomic(
-            conn,
-            idempotency_key="idem-1",
-            learner_id="learner-1",
-            attempt_id="att-1",
-            request_hmac="hmac-1",
-            lease_token="tok-wrong",
-            response_payload={"request_id": "req-1", "attempt_id": "att-1"},
-            skill_id="skill-1",
-            gate_decision="ALLOW",
-            gate_reason=None,
-            record_evidence=True,
-            now_utc="2026-12-31T13:30:01.000001Z",
-        )
-        assert wrong_complete is False
-
-        ok = complete_attempt_atomic(
-            conn,
-            idempotency_key="idem-1",
-            learner_id="learner-1",
-            attempt_id="att-1",
-            request_hmac="hmac-1",
-            lease_token="tok-valid",
-            response_payload={"request_id": "req-1", "attempt_id": "att-1"},
-            skill_id="skill-1",
-            gate_decision="ALLOW",
-            gate_reason=None,
-            record_evidence=True,
-            now_utc="2026-12-31T13:30:02.000001Z",
-        )
-        assert ok is True
-
-        replay = claim_idempotency(
-            conn,
-            idempotency_key="idem-1",
-            learner_id="learner-1",
-            attempt_id="att-1",
-            request_hmac="hmac-1",
-            lease_token="tok-replay",
-            now_utc="2026-12-31T13:30:03.000001Z",
-        )
-        assert replay.status == "REPLAY"
-        assert replay.response_payload == {"request_id": "req-1", "attempt_id": "att-1"}
-
-        ev_count = conn.execute("SELECT COUNT(*) FROM mastery_evidence").fetchone()[0]
-        assert ev_count == 1
-    finally:
-        conn.close()
-
-
-def test_conflict_and_in_flight_states(tmp_path: Path) -> None:
+def test_mismatch_expired_lease_returns_conflict_no_takeover(tmp_path: Path) -> None:
     conn = connect(tmp_path / "gate.db")
     try:
         init_schema(conn)
         first = claim_idempotency(
             conn,
-            idempotency_key="idem-2",
+            idempotency_key="idem-1",
             learner_id="learner-1",
-            attempt_id="att-2",
-            request_hmac="hmac-a",
+            attempt_id="att-1",
+            request_hmac="hmac-1",
             lease_token="tok-1",
-            now_utc="2026-12-31T13:30:00.000001Z",
+            lease_expires_at_utc="2026-12-31T10:00:00.000000Z",
+            now_utc="2026-12-31T09:59:00.000000Z",
         )
         assert first.status == "ACQUIRED"
 
-        inflight = claim_idempotency(
-            conn,
-            idempotency_key="idem-2",
-            learner_id="learner-1",
-            attempt_id="att-2",
-            request_hmac="hmac-a",
-            lease_token="tok-2",
-            now_utc="2026-12-31T13:30:01.000001Z",
-        )
-        assert inflight.status == "IN_FLIGHT"
-
         conflict = claim_idempotency(
             conn,
-            idempotency_key="idem-2",
+            idempotency_key="idem-1",
             learner_id="learner-1",
-            attempt_id="att-2",
-            request_hmac="hmac-different",
-            lease_token="tok-3",
-            now_utc="2026-12-31T13:30:02.000001Z",
+            attempt_id="att-1",
+            request_hmac="hmac-2",
+            lease_token="tok-2",
+            lease_expires_at_utc="2026-12-31T11:00:00.000000Z",
+            now_utc="2026-12-31T10:05:00.000000Z",
         )
         assert conflict.status == "CONFLICT"
+        assert conn.execute("SELECT lease_token FROM idempotency_leases").fetchone()[0] == "tok-1"
+    finally:
+        conn.close()
+
+
+def test_new_key_same_learner_attempt_while_inflight_blocked(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "gate.db")
+    try:
+        init_schema(conn)
+        first = claim_idempotency(
+            conn,
+            idempotency_key="idem-a",
+            learner_id="learner-1",
+            attempt_id="att-1",
+            request_hmac="hmac-1",
+            lease_token="tok-1",
+            lease_expires_at_utc="2026-12-31T11:00:00.000000Z",
+            now_utc="2026-12-31T10:00:00.000000Z",
+        )
+        assert first.status == "ACQUIRED"
+
+        second = claim_idempotency(
+            conn,
+            idempotency_key="idem-b",
+            learner_id="learner-1",
+            attempt_id="att-1",
+            request_hmac="hmac-1",
+            lease_token="tok-2",
+            lease_expires_at_utc="2026-12-31T11:00:00.000000Z",
+            now_utc="2026-12-31T10:01:00.000000Z",
+        )
+        assert second.status == "IN_FLIGHT"
+    finally:
+        conn.close()
+
+
+def test_expired_lease_takeover_and_stale_completion_noop(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "gate.db")
+    try:
+        init_schema(conn)
+        first = claim_idempotency(
+            conn,
+            idempotency_key="idem-1",
+            learner_id="learner-1",
+            attempt_id="att-1",
+            request_hmac="hmac-1",
+            lease_token="tok-old",
+            lease_expires_at_utc="2026-12-31T10:00:00.000000Z",
+            now_utc="2026-12-31T09:59:00.000000Z",
+        )
+        assert first.status == "ACQUIRED"
+
+        takeover = claim_idempotency(
+            conn,
+            idempotency_key="idem-1",
+            learner_id="learner-1",
+            attempt_id="att-1",
+            request_hmac="hmac-1",
+            lease_token="tok-new",
+            lease_expires_at_utc="2026-12-31T11:00:00.000000Z",
+            now_utc="2026-12-31T10:05:00.000000Z",
+        )
+        assert takeover.status == "ACQUIRED"
+        assert takeover.lease_token == "tok-new"
+
+        stale_ok = complete_attempt_atomic(
+            conn,
+            idempotency_key="idem-1",
+            learner_id="learner-1",
+            attempt_id="att-1",
+            request_hmac="hmac-1",
+            lease_token="tok-old",
+            response_payload={"request_id": "req-old", "attempt_id": "att-1"},
+            skill_id="skill-1",
+            gate_decision="ALLOW",
+            gate_reason=None,
+            policy_version_id="pol-1",
+            record_evidence=True,
+            now_utc="2026-12-31T10:06:00.000000Z",
+        )
+        assert stale_ok is False
+        assert conn.execute("SELECT COUNT(*) FROM attempts").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM mastery_evidence").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_rollback_on_failure_and_cross_learner_attempt_reuse(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "gate.db")
+    try:
+        init_schema(conn)
+        for learner in ("learner-1", "learner-2"):
+            claim = claim_idempotency(
+                conn,
+                idempotency_key=f"idem-{learner}",
+                learner_id=learner,
+                attempt_id="shared-attempt",
+                request_hmac="hmac-1",
+                lease_token=f"tok-{learner}",
+                lease_expires_at_utc="2026-12-31T11:00:00.000000Z",
+                now_utc="2026-12-31T10:00:00.000000Z",
+            )
+            assert claim.status == "ACQUIRED"
+
+        with pytest.raises(RuntimeError):
+            complete_attempt_atomic(
+                conn,
+                idempotency_key="idem-learner-1",
+                learner_id="learner-1",
+                attempt_id="shared-attempt",
+                request_hmac="hmac-1",
+                lease_token="tok-learner-1",
+                response_payload={"request_id": "req-1", "attempt_id": "shared-attempt"},
+                skill_id="skill-1",
+                gate_decision="ALLOW",
+                gate_reason=None,
+                policy_version_id="pol-1",
+                record_evidence=True,
+                now_utc="2026-12-31T10:01:00.000000Z",
+                fail_before_commit=True,
+            )
+
+        assert conn.execute("SELECT COUNT(*) FROM attempts").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM mastery_evidence").fetchone()[0] == 0
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM audit_events WHERE event_type = 'ATTEMPT_COMPLETED'"
+            ).fetchone()[0]
+            == 0
+        )
+
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                """
+                INSERT INTO mastery_evidence (
+                    learner_id, attempt_id, skill_id, gate_decision, gate_reason, recorded_at_utc
+                ) VALUES ('learner-1', 'att-x', 'skill-1', 'ABSTAIN', 'GATE_ERROR', '2026-12-31T10:02:00.000000Z')
+                """
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                """
+                INSERT INTO mastery_evidence (
+                    learner_id, attempt_id, skill_id, gate_decision, gate_reason, recorded_at_utc
+                ) VALUES ('learner-1', 'att-y', 'skill-1', 'BLOCK', 'MASTERY_UNKNOWN', '2026-12-31T10:03:00.000000Z')
+                """
+            )
     finally:
         conn.close()

@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS idempotency_leases (
     request_hmac TEXT NOT NULL,
     lease_token TEXT NOT NULL,
     state TEXT NOT NULL CHECK (state IN ('IN_FLIGHT', 'COMPLETED')),
+    lease_expires_at_utc TEXT NOT NULL,
     response_json TEXT,
     created_at_utc TEXT NOT NULL,
     updated_at_utc TEXT NOT NULL,
@@ -35,11 +36,50 @@ CREATE TABLE IF NOT EXISTS mastery_evidence (
     learner_id TEXT NOT NULL,
     attempt_id TEXT NOT NULL,
     skill_id TEXT NOT NULL,
-    gate_decision TEXT NOT NULL,
+    gate_decision TEXT NOT NULL CHECK (gate_decision IN ('ALLOW', 'BLOCK')),
     gate_reason TEXT,
     recorded_at_utc TEXT NOT NULL,
+    CHECK (NOT (gate_decision = 'BLOCK' AND gate_reason = 'MASTERY_UNKNOWN')),
     UNIQUE (learner_id, attempt_id)
 );
+
+CREATE TABLE IF NOT EXISTS policy_versions (
+    version_id TEXT PRIMARY KEY,
+    is_active INTEGER NOT NULL DEFAULT 0 CHECK (is_active IN (0, 1)),
+    created_at_utc TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_type TEXT NOT NULL,
+    learner_id TEXT,
+    attempt_id TEXT,
+    idempotency_key TEXT,
+    policy_version_id TEXT,
+    payload_json TEXT NOT NULL,
+    created_at_utc TEXT NOT NULL
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_audit_events_no_update
+BEFORE UPDATE ON audit_events
+BEGIN
+    SELECT RAISE(ABORT, 'audit_events is append-only');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_audit_events_no_delete
+BEFORE DELETE ON audit_events
+BEGIN
+    SELECT RAISE(ABORT, 'audit_events is append-only');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_policy_versions_single_active
+AFTER UPDATE OF is_active ON policy_versions
+WHEN NEW.is_active = 1
+BEGIN
+    UPDATE policy_versions
+    SET is_active = 0
+    WHERE version_id != NEW.version_id AND is_active = 1;
+END;
 """
 
 
@@ -63,9 +103,18 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
 def init_schema(conn: sqlite3.Connection) -> None:
     conn.execute("BEGIN IMMEDIATE;")
     try:
-        statements = [stmt.strip() for stmt in SCHEMA_SQL.split(";") if stmt.strip()]
-        for stmt in statements:
-            conn.execute(stmt)
+        buf: list[str] = []
+        for raw_line in SCHEMA_SQL.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("--"):
+                continue
+            buf.append(raw_line)
+            sql = "\n".join(buf).strip()
+            if sqlite3.complete_statement(sql):
+                conn.execute(sql)
+                buf.clear()
+        if buf:
+            raise sqlite3.OperationalError("incomplete SQL statement in SCHEMA_SQL")
         conn.execute("COMMIT;")
     except Exception:
         try:
@@ -83,13 +132,14 @@ def claim_idempotency(
     attempt_id: str,
     request_hmac: str,
     lease_token: str,
+    lease_expires_at_utc: str,
     now_utc: str,
 ) -> LeaseClaim:
     conn.execute("BEGIN IMMEDIATE;")
     try:
         row = conn.execute(
             """
-            SELECT request_hmac, lease_token, state, response_json
+            SELECT idempotency_key, request_hmac, lease_token, state, lease_expires_at_utc, response_json
             FROM idempotency_leases
             WHERE idempotency_key = ? OR (learner_id = ? AND attempt_id = ?)
             """,
@@ -100,19 +150,57 @@ def claim_idempotency(
             if row["request_hmac"] != request_hmac:
                 conn.execute("COMMIT;")
                 return LeaseClaim(status="CONFLICT")
-            if row["state"] == "IN_FLIGHT":
+            if row["state"] == "COMPLETED":
+                payload = json.loads(row["response_json"]) if row["response_json"] else None
                 conn.execute("COMMIT;")
-                return LeaseClaim(status="IN_FLIGHT")
-            payload = json.loads(row["response_json"]) if row["response_json"] else None
+                return LeaseClaim(status="REPLAY", response_payload=payload)
+            if row["lease_expires_at_utc"] <= now_utc:
+                cur = conn.execute(
+                    """
+                    UPDATE idempotency_leases
+                    SET lease_token = ?, lease_expires_at_utc = ?, updated_at_utc = ?
+                    WHERE idempotency_key = ?
+                      AND state = 'IN_FLIGHT'
+                      AND request_hmac = ?
+                      AND lease_expires_at_utc <= ?
+                    """,
+                    (
+                        lease_token,
+                        lease_expires_at_utc,
+                        now_utc,
+                        row["idempotency_key"],
+                        request_hmac,
+                        now_utc,
+                    ),
+                )
+                if cur.rowcount == 1:
+                    conn.execute(
+                        """
+                        INSERT INTO audit_events (
+                            event_type, learner_id, attempt_id, idempotency_key,
+                            policy_version_id, payload_json, created_at_utc
+                        ) VALUES ('LEASE_TAKEOVER', ?, ?, ?, NULL, ?, ?)
+                        """,
+                        (
+                            learner_id,
+                            attempt_id,
+                            row["idempotency_key"],
+                            json.dumps({"lease_token": lease_token}, sort_keys=True),
+                            now_utc,
+                        ),
+                    )
+                    conn.execute("COMMIT;")
+                    return LeaseClaim(status="ACQUIRED", lease_token=lease_token)
             conn.execute("COMMIT;")
-            return LeaseClaim(status="REPLAY", response_payload=payload)
+            return LeaseClaim(status="IN_FLIGHT")
 
         conn.execute(
             """
             INSERT INTO idempotency_leases (
                 idempotency_key, learner_id, attempt_id, request_hmac,
-                lease_token, state, response_json, created_at_utc, updated_at_utc
-            ) VALUES (?, ?, ?, ?, ?, 'IN_FLIGHT', NULL, ?, ?)
+                lease_token, state, lease_expires_at_utc, response_json,
+                created_at_utc, updated_at_utc
+            ) VALUES (?, ?, ?, ?, ?, 'IN_FLIGHT', ?, NULL, ?, ?)
             """,
             (
                 idempotency_key,
@@ -120,6 +208,7 @@ def claim_idempotency(
                 attempt_id,
                 request_hmac,
                 lease_token,
+                lease_expires_at_utc,
                 now_utc,
                 now_utc,
             ),
@@ -130,7 +219,10 @@ def claim_idempotency(
         conn.execute("ROLLBACK;")
         return LeaseClaim(status="CONFLICT")
     except Exception:
-        conn.execute("ROLLBACK;")
+        try:
+            conn.execute("ROLLBACK;")
+        except sqlite3.OperationalError:
+            pass
         raise
 
 
@@ -146,8 +238,10 @@ def complete_attempt_atomic(
     skill_id: str,
     gate_decision: str,
     gate_reason: str | None,
+    policy_version_id: str | None,
     record_evidence: bool,
     now_utc: str,
+    fail_before_commit: bool = False,
 ) -> bool:
     serialized = json.dumps(response_payload, sort_keys=True, separators=(",", ":"))
     conn.execute("BEGIN IMMEDIATE;")
@@ -187,8 +281,38 @@ def complete_attempt_atomic(
                 (learner_id, attempt_id, skill_id, gate_decision, gate_reason, now_utc),
             )
 
+        conn.execute(
+            """
+            INSERT INTO audit_events (
+                event_type, learner_id, attempt_id, idempotency_key,
+                policy_version_id, payload_json, created_at_utc
+            ) VALUES ('ATTEMPT_COMPLETED', ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                learner_id,
+                attempt_id,
+                idempotency_key,
+                policy_version_id,
+                json.dumps(
+                    {
+                        "gate_decision": gate_decision,
+                        "gate_reason": gate_reason,
+                        "record_evidence": record_evidence,
+                    },
+                    sort_keys=True,
+                ),
+                now_utc,
+            ),
+        )
+
+        if fail_before_commit:
+            raise RuntimeError("simulated mid-transaction failure")
+
         conn.execute("COMMIT;")
         return True
     except Exception:
-        conn.execute("ROLLBACK;")
+        try:
+            conn.execute("ROLLBACK;")
+        except sqlite3.OperationalError:
+            pass
         raise
