@@ -260,3 +260,54 @@ def test_mastery_evidence_check_rejects_invalid_combinations(
             )
     finally:
         conn.close()
+
+
+def test_expired_lease_takeover_with_new_key_can_complete(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "gate.db")
+    try:
+        init_schema(conn)
+        first = claim_idempotency(
+            conn,
+            idempotency_key="idem-old",
+            learner_id="learner-tk",
+            attempt_id="att-tk",
+            request_hmac="hmac-tk",
+            lease_token="tok-old",
+            lease_expires_at_utc="2026-12-31T10:00:00.000000Z",
+            now_utc="2026-12-31T09:59:00.000000Z",
+        )
+        assert first.status == "ACQUIRED"
+
+        takeover = claim_idempotency(
+            conn,
+            idempotency_key="idem-new",
+            learner_id="learner-tk",
+            attempt_id="att-tk",
+            request_hmac="hmac-tk",
+            lease_token="tok-new",
+            lease_expires_at_utc="2026-12-31T11:00:00.000000Z",
+            now_utc="2026-12-31T10:05:00.000000Z",
+        )
+        assert takeover.status == "ACQUIRED"
+        assert takeover.lease_token == "tok-new"
+
+        ok = complete_attempt_atomic(
+            conn,
+            idempotency_key="idem-new",
+            learner_id="learner-tk",
+            attempt_id="att-tk",
+            request_hmac="hmac-tk",
+            lease_token="tok-new",
+            response_payload={"request_id": "req-new", "attempt_id": "att-tk"},
+            skill_id="skill-1",
+            gate_decision="ALLOW",
+            gate_reason=None,
+            policy_version_id="pol-1",
+            record_evidence=True,
+            now_utc="2026-12-31T10:06:00.000000Z",
+        )
+        assert ok is True
+        assert conn.execute("SELECT COUNT(*) FROM attempts").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM mastery_evidence").fetchone()[0] == 1
+    finally:
+        conn.close()

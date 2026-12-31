@@ -161,13 +161,14 @@ def claim_idempotency(
                 cur = conn.execute(
                     """
                     UPDATE idempotency_leases
-                    SET lease_token = ?, lease_expires_at_utc = ?, updated_at_utc = ?
+                    SET idempotency_key = ?, lease_token = ?, lease_expires_at_utc = ?, updated_at_utc = ?
                     WHERE idempotency_key = ?
                       AND state = 'IN_FLIGHT'
                       AND request_hmac = ?
                       AND lease_expires_at_utc <= ?
                     """,
                     (
+                        idempotency_key,
                         lease_token,
                         lease_expires_at_utc,
                         now_utc,
@@ -187,7 +188,7 @@ def claim_idempotency(
                         (
                             learner_id,
                             attempt_id,
-                            row["idempotency_key"],
+                            idempotency_key,
                             json.dumps({"lease_token": lease_token}, sort_keys=True),
                             now_utc,
                         ),
